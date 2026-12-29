@@ -9,6 +9,5 @@ __description__ = "High-performance training script for PDEBench with temporal e
 
 from .src.models import *
 from .src.optimizers import *
-from .src.data import *
 from .src.utils import *
 from .src.monitoring import *
