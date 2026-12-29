@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -7,7 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
-from omegaconf import DictConfig
+from omegaconf import DictConfig, ListConfig
 from torch.utils.data import DataLoader, Dataset
 
 from ops.degradation import apply_degradation_operator
@@ -95,31 +96,49 @@ class _ObsCfg:
     boundary: str = "mirror"
 
 
-def _parse_obs_cfg(cfg: Any) -> _ObsCfg:
-    if cfg is None:
-        return _ObsCfg(mode="SR")
+def _option(cfg: Any, name: str, default: Any = None) -> Any:
+    if isinstance(cfg, Mapping):
+        return cfg.get(name, default)
+    return getattr(cfg, name, default)
 
-    mode = str(getattr(cfg, "mode", "SR"))
-    sr = getattr(cfg, "sr", None)
-    crop = getattr(cfg, "crop", None)
+
+def _parse_obs_cfg(cfg: Any) -> _ObsCfg:
+    mode = str(_option(cfg, "mode", "SR"))
     if mode.lower() == "sr":
-        scale = int(getattr(sr, "scale_factor", getattr(cfg, "scale", 1))) if sr is not None else int(getattr(cfg, "scale", 1))
-        sigma = float(getattr(sr, "blur_sigma", getattr(cfg, "sigma", 0.0))) if sr is not None else float(getattr(cfg, "sigma", 0.0))
-        kernel = int(getattr(sr, "blur_kernel_size", getattr(cfg, "blur_kernel", getattr(cfg, "kernel_size", 1)))) if sr is not None else int(getattr(cfg, "blur_kernel", getattr(cfg, "kernel_size", 1)))
-        boundary = str(getattr(sr, "boundary_mode", getattr(cfg, "boundary", "mirror"))) if sr is not None else str(getattr(cfg, "boundary", "mirror"))
-        noise_std = float(getattr(sr, "noise_std", getattr(cfg, "noise_std", 0.0))) if sr is not None else float(getattr(cfg, "noise_std", 0.0))
-        return _ObsCfg(mode="SR", scale=scale, sigma=sigma, kernel_size=kernel, noise_std=noise_std, boundary=boundary)
+        sr = _option(cfg, "sr")
+        kernel = _option(cfg, "blur_kernel", _option(cfg, "kernel_size", 1))
+        return _ObsCfg(
+            mode="SR",
+            scale=int(_option(sr, "scale_factor", _option(cfg, "scale", 1))),
+            sigma=float(_option(sr, "blur_sigma", _option(cfg, "sigma", 0.0))),
+            kernel_size=int(_option(sr, "blur_kernel_size", kernel)),
+            boundary=str(_option(sr, "boundary_mode", _option(cfg, "boundary", "mirror"))),
+            noise_std=float(_option(sr, "noise_std", _option(cfg, "noise_std", 0.0))),
+        )
 
     if mode.lower() == "crop":
-        crop_size = getattr(crop, "crop_size", getattr(cfg, "crop_size", (0, 0)))
-        if isinstance(crop_size, (list, tuple)) and len(crop_size) == 2:
-            cs = (int(crop_size[0]), int(crop_size[1]))
+        crop = _option(cfg, "crop")
+        size = _option(crop, "crop_size", _option(cfg, "crop_size", (0, 0)))
+        # YAML lists arrive as ListConfig. Never silently turn a requested
+        # partial observation into a full target when alignment rounds to zero.
+        align = int(_option(crop, "patch_align", _option(cfg, "patch_align", 1)))
+        if align <= 0:
+            raise ValueError("patch_align must be positive")
+        if size is None:
+            crop_size = (0, 0)
+        elif isinstance(size, (list, tuple, ListConfig)) and len(size) == 2:
+            crop_size = (int(size[0]), int(size[1]))
         else:
-            cs = (0, 0)
-        patch_align = int(getattr(crop, "patch_align", getattr(cfg, "patch_align", 1))) if crop is not None else int(getattr(cfg, "patch_align", 1))
-        center_sampler = str(getattr(crop, "crop_strategy", getattr(cfg, "center_sampler", "uniform"))) if crop is not None else str(getattr(cfg, "center_sampler", "uniform"))
-        boundary = str(getattr(crop, "boundary_mode", getattr(cfg, "boundary", "mirror"))) if crop is not None else str(getattr(cfg, "boundary", "mirror"))
-        return _ObsCfg(mode="Crop", crop_size=cs, patch_align=patch_align, center_sampler=center_sampler, boundary=boundary)
+            raise ValueError("crop_size must contain height and width")
+        if crop_size != (0, 0) and min(crop_size) < align:
+            raise ValueError("crop_size must cover at least one aligned patch")
+        return _ObsCfg(
+            mode="Crop",
+            crop_size=crop_size,
+            patch_align=align,
+            center_sampler=str(_option(crop, "crop_strategy", _option(cfg, "center_sampler", "uniform"))),
+            boundary=str(_option(crop, "boundary_mode", _option(cfg, "boundary", "mirror"))),
+        )
 
     return _ObsCfg(mode=mode)
 

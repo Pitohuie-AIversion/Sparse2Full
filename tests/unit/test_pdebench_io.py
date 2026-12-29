@@ -4,8 +4,9 @@ import h5py
 import numpy as np
 import pytest
 import torch
+from omegaconf import OmegaConf
 
-from datasets.pdebench import PDEBenchBase, _load_case_tensor
+from datasets.pdebench import PDEBenchBase, PDEBenchDataModule, _load_case_tensor, _parse_obs_cfg
 
 
 @pytest.mark.parametrize("layout", ["group", "tensor"])
@@ -72,3 +73,58 @@ def test_final_frame_from_compressed_hdf5(tmp_path):
         h5.create_dataset("tensor", data=values[:, :, None], compression="gzip")
         fields = _load_case_tensor(h5, "1", ["u"])
         np.testing.assert_array_equal(fields.numpy(), expected[:1])
+
+
+@pytest.mark.parametrize("omega", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_configured_crop_limits_visible_pixels(tmp_path, omega, nested):
+    path = tmp_path / "crop.h5"
+    with h5py.File(path, "w") as f:
+        f["tensor"] = np.ones((1, 1, 32, 48), dtype=np.float32)
+    params = {"crop_size": [11, 17], "patch_align": 4}
+    if nested:
+        params["crop_strategy"] = "boundary"
+        observation = {"mode": "Crop", "crop": params, "crop_size": [32, 48]}
+    else:
+        observation = {"mode": "Crop", "center_sampler": "boundary", **params}
+    cfg = {"data_path": str(path), "keys": ["tensor"], "observation": observation}
+    module = PDEBenchDataModule(OmegaConf.create(cfg) if omega else cfg)
+    module.setup()
+    for dataset in (module.train_dataset, module.val_dataset, module.test_dataset):
+        item = dataset[0]
+        assert item["h_params"]["task"] == "Crop"
+        assert item["h_params"]["crop_box"] == (0, 0, 16, 8)
+        expected = torch.zeros_like(item["target"])
+        expected[:, :8, :16] = 1
+        torch.testing.assert_close(item["mask"], expected)
+        torch.testing.assert_close(item["baseline"], expected)
+
+
+@pytest.mark.parametrize("omega", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_configured_sr_downsamples_observations(tmp_path, omega, nested):
+    path = tmp_path / "sr.h5"
+    with h5py.File(path, "w") as f:
+        f["tensor"] = np.arange(32 * 48, dtype=np.float32).reshape(1, 1, 32, 48)
+    if nested:
+        observation = {"mode": "SR", "scale": 1, "sr": {"scale_factor": 4}}
+    else:
+        observation = {"mode": "SR", "scale": 4}
+    cfg = {"data_path": str(path), "keys": ["tensor"], "observation": observation}
+    module = PDEBenchDataModule(OmegaConf.create(cfg) if omega else cfg)
+    module.setup()
+    item = module.train_dataset[0]
+    assert item["lr_observation"].shape == (1, 8, 12)
+    assert item["target"].shape == (1, 32, 48)
+
+
+@pytest.mark.parametrize("size,align", [([8], 4), ([0, 16], 4), ([3, 16], 4), ([8, 8], 0)])
+def test_invalid_crop_cannot_expose_full_target(size, align):
+    cfg = OmegaConf.create({"mode": "Crop", "crop_size": size, "patch_align": align})
+    with pytest.raises(ValueError, match="crop_size|patch_align"):
+        _parse_obs_cfg(cfg)
+
+
+@pytest.mark.parametrize("size", [None, [0, 0]])
+def test_disabled_crop_remains_disabled(size):
+    assert _parse_obs_cfg({"mode": "Crop", "crop_size": size}).crop_size == (0, 0)
